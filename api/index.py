@@ -631,6 +631,7 @@ STORE_ALIASES = {
     "la estacion": "57K5031",          # La Estación Ibagué; "Gran Estación" es otra tienda
     "villavicencio": "57K5033",        # Rappi tiene aparte "Unico Villavicencio" (57K5026)
     "mayorca mega plaza": "57K5042",   # se mantiene lo que asignaba la versión anterior
+    "cra 5": "57K5054",                # Avenida Quinta (Cra 5) de Ibagué, confirmado por Juan
 }
 
 # Tiendas reales que todavía no tienen CHMPS en el diccionario. Se dejan sin
