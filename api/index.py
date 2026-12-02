@@ -2,7 +2,9 @@ import difflib
 import unicodedata
 import re
 import base64
+import datetime
 import io
+import numbers
 
 import pandas as pd
 from typing import List
@@ -20,6 +22,50 @@ def normalize_text(text: str) -> str:
     value = "".join(ch if ch.isalnum() or ch.isspace() else " " for ch in value)
     value = " ".join(value.split())
     return value
+
+
+def fix_mojibake(value):
+    """Repara textos con tildes dañadas, p. ej. 'MedellÃ­n' -> 'Medellín'.
+
+    Rappi entrega algunos archivos con el UTF-8 leído como Windows-1252.
+    Si el texto no se puede reparar limpiamente, se devuelve sin cambios.
+    """
+    if not isinstance(value, str) or ("Ã" not in value and "Â" not in value):
+        return value
+    try:
+        raw = bytearray()
+        for ch in value:
+            code = ord(ch)
+            if code < 256:
+                raw.append(code)
+            else:
+                raw.extend(ch.encode("cp1252"))
+        return raw.decode("utf-8")
+    except (UnicodeEncodeError, UnicodeDecodeError):
+        return value
+
+
+def is_text_series(series) -> bool:
+    return pd.api.types.is_object_dtype(series) or pd.api.types.is_string_dtype(series)
+
+
+def clean_text_columns(df: pd.DataFrame) -> pd.DataFrame:
+    df = df.copy()
+    df.columns = [fix_mojibake(str(c)).strip() for c in df.columns]
+    for position in range(df.shape[1]):
+        series = df.iloc[:, position]
+        if is_text_series(series):
+            df.isetitem(position, series.map(fix_mojibake))
+    return df
+
+
+def is_missing(value) -> bool:
+    if value is None:
+        return True
+    try:
+        return bool(pd.isna(value))
+    except (TypeError, ValueError):
+        return False
 
 
 def extract_store_name(store_value) -> str:
@@ -43,19 +89,18 @@ def extract_store_name(store_value) -> str:
     return name.strip()
 
 
-def get_best_fuzzy_match(store_key: str, mapping: dict, min_ratio: float = 0.65):
-    normalized_key = normalize_text(store_key)
-    if not normalized_key:
+def best_fuzzy_code(store_key: str, mapping: dict, min_ratio: float = 0.8):
+    """Solo para errores de escritura (p. ej. 'kenedy' -> 'kennedy').
+
+    El umbral es alto a propósito: con 0.65 'acqua barranquilla' terminaba en
+    'unico barranquilla' y 'la estacion' en 'gran estacion'.
+    """
+    if not store_key:
         return None
     best_ratio = 0.0
     best_code = None
     for candidate, code in mapping.items():
-        candidate_norm = normalize_text(candidate)
-        if not candidate_norm:
-            continue
-        if normalized_key == candidate_norm or normalized_key in candidate_norm or candidate_norm in normalized_key:
-            return code
-        ratio = difflib.SequenceMatcher(None, normalized_key, candidate_norm).ratio()
+        ratio = difflib.SequenceMatcher(None, store_key, candidate).ratio()
         if ratio > best_ratio:
             best_ratio = ratio
             best_code = code
@@ -96,70 +141,149 @@ def find_chmps_columns(df):
     return None, None
 
 
-def combine_date_time(df, date_col, time_col, output_col="Fecha Hora", drop_originals=False):
-    if date_col not in df.columns or time_col not in df.columns:
-        return df
-    df = df.copy()
+# ── Fechas ──────────────────────────────────────────────────────────────────
+# DiDi entrega la fecha como "MM-DD" (p. ej. "11-28"), SIN año. Antes se dejaba
+# que pandas adivinara el formato y lo leía como día 11 / mes 1 / año 2028, por
+# eso salían fechas de 2001 a 2030. Ahora el formato se interpreta de forma
+# explícita y el año se toma del rango que trae el nombre del archivo:
+# "_Reporte diario de calificaciones(25-11-2026_01-12-2026).xlsx".
 
-    def parse_date(series):
-        if pd.api.types.is_datetime64_any_dtype(series):
-            return series.dt.strftime("%Y-%m-%d")
-        if pd.api.types.is_numeric_dtype(series):
-            converted = pd.to_datetime(series, unit="d", origin="1899-12-30", errors="coerce")
-            if converted.notna().any():
-                return converted.dt.strftime("%Y-%m-%d")
-        series_str = series.astype(str).str.strip()
-        series_str = series_str.replace({"": pd.NA, "nan": pd.NA, "NaT": pd.NA})
-        for fmt in ["%Y-%m-%d", "%Y/%m/%d", "%m-%d-%Y", "%m/%d/%Y", "%d-%m-%Y", "%d/%m/%Y"]:
-            parsed = pd.to_datetime(series_str, errors="coerce", format=fmt)
-            if parsed.notna().any():
-                return parsed.dt.strftime("%Y-%m-%d")
-        parsed = pd.to_datetime(series_str, errors="coerce", dayfirst=False)
-        return parsed.dt.strftime("%Y-%m-%d")
+REPORT_RANGE_RE = re.compile(r"(\d{1,2})-(\d{1,2})-(\d{4})\s*[_\-]\s*(\d{1,2})-(\d{1,2})-(\d{4})")
+DATE_TOLERANCE = datetime.timedelta(days=7)
 
-    def parse_time(series):
-        if pd.api.types.is_datetime64_any_dtype(series):
-            return series.dt.strftime("%H:%M")
-        if pd.api.types.is_timedelta64_dtype(series):
-            return (series.dt.total_seconds() // 60).astype(int).apply(
-                lambda m: f"{int(m // 60):02d}:{int(m % 60):02d}"
-            )
-        if pd.api.types.is_numeric_dtype(series):
-            converted = pd.to_timedelta(series, unit="d", errors="coerce")
-            if converted.notna().any():
-                minutes = (converted.dt.total_seconds() // 60).astype('Int64')
-                return minutes.apply(
-                    lambda m: f"{int(m // 60):02d}:{int(m % 60):02d}" if pd.notna(m) else pd.NA
-                )
-        parsed = pd.to_datetime(series, errors="coerce", format="%H:%M")
-        if parsed.notna().any():
-            return parsed.dt.strftime("%H:%M")
-        parsed = pd.to_datetime(series, errors="coerce", format="%H:%M:%S")
-        if parsed.notna().any():
-            return parsed.dt.strftime("%H:%M")
-        return pd.to_datetime(series, errors="coerce").dt.strftime("%H:%M")
 
-    fecha_formatted = parse_date(df[date_col])
-    hora_formatted = parse_time(df[time_col])
-    valid_mask = fecha_formatted.notna() & hora_formatted.notna()
-    combined = pd.Series([pd.NA] * len(df), index=df.index, dtype="object")
-    if valid_mask.any():
-        combined_dates = fecha_formatted[valid_mask].str.cat(hora_formatted[valid_mask], sep=" ")
-        parsed = pd.to_datetime(combined_dates, errors="coerce", dayfirst=False)
-        combined.loc[valid_mask] = parsed.dt.strftime("%Y-%m-%d %H:%M")
-    df[output_col] = combined
-    if drop_originals:
-        cols = [c for c in df.columns if c not in [date_col, time_col]]
-        if output_col not in cols:
-            cols.append(output_col)
-        df = df.loc[:, cols]
-    return df
+def parse_report_range(filename):
+    match = REPORT_RANGE_RE.search(filename or "")
+    if not match:
+        return None
+    d1, m1, y1, d2, m2, y2 = (int(x) for x in match.groups())
+    try:
+        return datetime.date(y1, m1, d1), datetime.date(y2, m2, d2)
+    except ValueError:
+        return None
+
+
+def resolve_year(month, day, report_range, today):
+    """Pone el año a una fecha "MM-DD" de DiDi."""
+    if report_range:
+        start, end = report_range
+        for year in sorted({start.year, end.year}, reverse=True):
+            try:
+                candidate = datetime.date(year, month, day)
+            except ValueError:
+                continue
+            if start - DATE_TOLERANCE <= candidate <= end + DATE_TOLERANCE:
+                return candidate
+    # Sin rango en el nombre del archivo: año actual, o el anterior si la
+    # fecha quedaría en el futuro (p. ej. un reporte de diciembre subido en enero).
+    for year in (today.year, today.year - 1):
+        try:
+            candidate = datetime.date(year, month, day)
+        except ValueError:
+            continue
+        if candidate <= today + DATE_TOLERANCE:
+            return candidate
+    return None
+
+
+def parse_didi_date(value, report_range, today):
+    if is_missing(value):
+        return None
+    if isinstance(value, datetime.datetime):
+        return value.date()
+    if isinstance(value, datetime.date):
+        return value
+    if isinstance(value, numbers.Number):
+        try:
+            return datetime.date(1899, 12, 30) + datetime.timedelta(days=int(value))
+        except (OverflowError, ValueError):
+            return None
+    text = str(value).strip()
+    try:
+        match = re.match(r"^(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:\s|T|$)", text)
+        if match:
+            year, month, day = (int(x) for x in match.groups())
+            return datetime.date(year, month, day)
+        match = re.match(r"^(\d{1,2})[-/](\d{1,2})[-/](\d{4})(?:\s|$)", text)
+        if match:
+            first, second, year = (int(x) for x in match.groups())
+            # DiDi pone el mes primero; si el primer número no puede ser mes, es el día.
+            month, day = (first, second) if first <= 12 else (second, first)
+            return datetime.date(year, month, day)
+        match = re.match(r"^(\d{1,2})[-/](\d{1,2})(?:\s|$)", text)
+        if match:
+            month, day = (int(x) for x in match.groups())
+            return resolve_year(month, day, report_range, today)
+    except ValueError:
+        return None
+    return None
+
+
+def parse_time_hm(value):
+    if is_missing(value):
+        return None
+    if isinstance(value, (datetime.datetime, datetime.time)):
+        return value.hour, value.minute
+    if isinstance(value, datetime.timedelta):
+        minutes = int(value.total_seconds() // 60) % 1440
+        return minutes // 60, minutes % 60
+    if isinstance(value, numbers.Number):
+        minutes = int(round((float(value) % 1) * 1440)) % 1440
+        return minutes // 60, minutes % 60
+    text = str(value).strip()
+    match = re.search(r"(\d{1,2}):(\d{2})", text)
+    if not match:
+        return None
+    hour, minute = int(match.group(1)), int(match.group(2))
+    if re.search(r"p\.?\s*m\.?", text, flags=re.IGNORECASE) and hour < 12:
+        hour += 12
+    elif re.search(r"a\.?\s*m\.?", text, flags=re.IGNORECASE) and hour == 12:
+        hour = 0
+    if hour > 23 or minute > 59:
+        return None
+    return hour, minute
+
+
+def build_didi_datetime(fecha, hora, report_range, today):
+    date_value = parse_didi_date(fecha, report_range, today)
+    time_value = parse_time_hm(hora)
+    if date_value is None or time_value is None:
+        return pd.NA
+    return f"{date_value:%Y-%m-%d} {time_value[0]:02d}:{time_value[1]:02d}"
+
+
+# Rappi cambió el formato: antes "27/09/2026 - 11:59 PM", ahora "29/11/2026 - 22:20".
+RAPPI_DATE_FORMATS = [
+    "%d/%m/%Y - %H:%M",
+    "%d/%m/%Y - %I:%M %p",
+    "%d/%m/%Y - %H:%M:%S",
+    "%d/%m/%Y %H:%M",
+    "%d/%m/%Y %I:%M %p",
+    "%Y-%m-%d %H:%M:%S",
+    "%Y-%m-%d %H:%M",
+]
+
+
+def parse_rappi_datetime(value):
+    if is_missing(value):
+        return None
+    if isinstance(value, datetime.datetime):
+        return value
+    text = " ".join(str(value).split())
+    text = re.sub(r"\s*a\.?\s*m\.?$", " AM", text, flags=re.IGNORECASE)
+    text = re.sub(r"\s*p\.?\s*m\.?$", " PM", text, flags=re.IGNORECASE)
+    for fmt in RAPPI_DATE_FORMATS:
+        try:
+            return datetime.datetime.strptime(text, fmt)
+        except ValueError:
+            continue
+    return None
 
 
 def build_order_create_week(df, fecha_hora_col="Fecha Hora"):
     if fecha_hora_col not in df.columns:
         return pd.Series(pd.NA, index=df.index, dtype="object")
-    parsed = pd.to_datetime(df[fecha_hora_col], errors="coerce")
+    parsed = pd.to_datetime(df[fecha_hora_col], errors="coerce", format="%Y-%m-%d %H:%M")
     iso = parsed.dt.isocalendar()
     week_series = pd.Series(pd.NA, index=df.index, dtype="object")
     valid = parsed.notna()
@@ -195,7 +319,11 @@ CHMPS_MAPPING_DICT = {
     "belen molinos": "57K5183",
     "bosa piamonte": "57K5147",
     "bosa": "57K5059",
-    "buenavista": "57K5111",
+    # DiDi llama "Buenavista" a la de Barranquilla (57K5044); la de Santa Marta
+    # es 57K5111 y la de Montería 57K5164 (según Jerarquia_KFC y los Cecos).
+    "buenavista": "57K5044",
+    "buenavista santa marta": "57K5111",
+    "buenavista monteria": "57K5164",
     "bulevar niza": "57K5021",
     "c c cencosud": "57K5185",
     "cabecera bucaramanga": "57K5099",
@@ -486,21 +614,122 @@ CHMPS_TO_OFFICIAL_NAME = {
     "57K5185": "KFC(Cc Cenco Limonar)", "57K5187": "KFC(Los Corales)",
 }
 
+# ── Asignación de tienda → CHMPS ─────────────────────────────────────────────
+
+# Palabras de marca/canal que no identifican la tienda
+# ("Kfc Pollo Belén Molinos - Turbo" es la tienda "belen molinos").
+STORE_NOISE_WORDS = {
+    "kfc", "pollo", "turbo", "sandwich", "sandwiches", "postre", "postres",
+    "alita", "alitas", "hamburguesa", "hamburguesas", "cc",
+}
+
+# Nombres que el diccionario no resuelve bien por sí solo (verificados contra
+# Jerarquia_KFC, el listado de Cecos y la ciudad que reporta DiDi).
+STORE_ALIASES = {
+    "acqua barranquilla": "57K5093",   # Ceco K093 "KFC AQUA B/QUILLA"
+    "santa fe med": "57K5019",         # Santa Fe Medellín, no Santa Fe Bogotá
+    "la estacion": "57K5031",          # La Estación Ibagué; "Gran Estación" es otra tienda
+    "villavicencio": "57K5033",        # Rappi tiene aparte "Unico Villavicencio" (57K5026)
+    "mayorca mega plaza": "57K5042",   # se mantiene lo que asignaba la versión anterior
+}
+
+# Tiendas reales que todavía no tienen CHMPS en el diccionario. Se dejan sin
+# asignar para que salgan en "Tiendas sin asignar" en vez de pegarse a otra.
+# "La Flora" es de Cali y se estaba sumando a La Florida (Medellín).
+STORE_WITHOUT_CHMPS = {"la flora"}
+
+
+def clean_store_key(text) -> str:
+    value = normalize_text(text)
+    value = re.sub(r"\bc c\b", "cc", value)
+    return " ".join(word for word in value.split() if word not in STORE_NOISE_WORDS)
+
+
+def _build_clean_mapping():
+    clean, conflicts = {}, set()
+    for key, code in CHMPS_MAPPING_DICT.items():
+        clean_key = clean_store_key(key)
+        if not clean_key:
+            continue
+        if clean_key in clean and clean[clean_key] != code:
+            conflicts.add(clean_key)
+        clean.setdefault(clean_key, code)
+    for clean_key in conflicts:
+        clean.pop(clean_key, None)
+    return clean
+
+
+CLEAN_MAPPING = _build_clean_mapping()
+
+
+def find_chmps(raw_name):
+    store_key = extract_store_name(raw_name)
+    if not store_key:
+        return pd.NA
+    normalized = normalize_text(store_key)
+    if normalized in CHMPS_MAPPING_DICT:
+        return CHMPS_MAPPING_DICT[normalized]
+    cleaned = clean_store_key(store_key)
+    if not cleaned or cleaned in STORE_WITHOUT_CHMPS:
+        return pd.NA
+    if cleaned in STORE_ALIASES:
+        return STORE_ALIASES[cleaned]
+    if cleaned in CLEAN_MAPPING:
+        return CLEAN_MAPPING[cleaned]
+
+    padded = f" {cleaned} "
+    # El nombre es parte de una sola tienda: "mayales" -> "mayales plaza comercial".
+    containing = [code for key, code in CLEAN_MAPPING.items() if padded in f" {key} "]
+    if containing and len(set(containing)) == 1:
+        return containing[0]
+    # Tiendas cuyo nombre aparece completo dentro del nombre: gana la más
+    # específica. Así "unicentro pereira" le gana a "unicentro" (Cali).
+    contained = [(len(key), code) for key, code in CLEAN_MAPPING.items() if f" {key} " in padded]
+    if contained:
+        return max(contained, key=lambda item: item[0])[1]
+    if containing:
+        return containing[0]
+    code = best_fuzzy_code(cleaned, CLEAN_MAPPING)
+    return code if code else pd.NA
+
+
+def assign_chmps(names: pd.Series) -> pd.Series:
+    cache = {}
+
+    def lookup(name):
+        key = "" if is_missing(name) else str(name)
+        if key not in cache:
+            cache[key] = find_chmps(key)
+        return cache[key]
+
+    return names.map(lookup)
+
 # ── FastAPI app ──────────────────────────────────────────────────────────────
 
 app = FastAPI()
 
 
 def process_didi(df: pd.DataFrame) -> pd.DataFrame:
+    today = datetime.date.today()
+    archivos = df["__archivo"] if "__archivo" in df.columns else pd.Series("", index=df.index)
+    rangos = archivos.map(parse_report_range)
+
     hora_cols = [c for c in df.columns if "hora" in c.lower() and "fecha" in c.lower()]
     if hora_cols:
-        df["Fecha Hora"] = pd.to_datetime(df[hora_cols[0]], errors="coerce").dt.strftime("%Y-%m-%d %H:%M")
+        fechas, horas = df[hora_cols[0]], df[hora_cols[0]]
     elif "Fecha" in df.columns and "Hora" in df.columns:
-        df = combine_date_time(df, date_col="Fecha", time_col="Hora", drop_originals=True)
+        fechas, horas = df["Fecha"], df["Hora"]
     else:
-        df["Fecha Hora"] = pd.NA
+        fechas = horas = None
 
-    mapping = CHMPS_MAPPING_DICT
+    if fechas is None:
+        df["Fecha Hora"] = pd.NA
+    else:
+        df["Fecha Hora"] = [
+            build_didi_datetime(fecha, hora, rango, today)
+            for fecha, hora, rango in zip(fechas, horas, rangos)
+        ]
+
     df = df.drop(columns=["Núm. de id. de la tienda", "Día", "Etiqueta de calificaciones del usuario"], errors="ignore")
 
     if "Nombre de la tienda" in df.columns:
@@ -516,20 +745,10 @@ def process_didi(df: pd.DataFrame) -> pd.DataFrame:
         df["Núm. de pedido"] = "SIN_ID"
         df["Núm. de pedido sin prefijo"] = "SIN_ID"
 
-    def get_chmps_value(row):
-        store_key = extract_store_name(row.get("Nombre de la tienda", ""))
-        if not store_key:
-            return pd.NA
-        normalized_key = normalize_text(store_key)
-        if normalized_key in mapping:
-            return mapping[normalized_key]
-        for rest, code in mapping.items():
-            if rest in normalized_key or normalized_key in rest:
-                return code
-        fuzzy_code = get_best_fuzzy_match(store_key, mapping)
-        return fuzzy_code if fuzzy_code else pd.NA
-
-    df["chmps"] = df.apply(get_chmps_value, axis=1)
+    if "Nombre de la tienda" in df.columns:
+        df["chmps"] = assign_chmps(df["Nombre de la tienda"])
+    else:
+        df["chmps"] = pd.NA
     df["country_code"] = "COL"
     df["order_create_week"] = build_order_create_week(df, "Fecha Hora")
     df["Núm. de pedido sin id"] = df["Núm. de pedido sin prefijo"]
@@ -558,22 +777,10 @@ def process_didi(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def process_rappi(df: pd.DataFrame) -> pd.DataFrame:
-    mapping = CHMPS_MAPPING_DICT
-
-    def get_chmps_value(row):
-        store_key = extract_store_name(str(row.get("Tienda", "")))
-        if not store_key:
-            return pd.NA
-        normalized_key = normalize_text(store_key)
-        if normalized_key in mapping:
-            return mapping[normalized_key]
-        for rest, code in mapping.items():
-            if rest in normalized_key or normalized_key in rest:
-                return code
-        fuzzy_code = get_best_fuzzy_match(store_key, mapping)
-        return fuzzy_code if fuzzy_code else pd.NA
-
-    df["chmps"] = df.apply(get_chmps_value, axis=1)
+    if "Tienda" in df.columns:
+        df["chmps"] = assign_chmps(df["Tienda"])
+    else:
+        df["chmps"] = pd.NA
     df["country_code"] = "COL"
 
     if "ID Orden" in df.columns:
@@ -602,7 +809,7 @@ def process_rappi(df: pd.DataFrame) -> pd.DataFrame:
     col_razon = next((c for c in df.columns if "raz" in c.lower() and "n" in c.lower()), None)
 
     if col_fecha and col_fecha in df.columns:
-        parsed_dates = pd.to_datetime(df[col_fecha], format='%d/%m/%Y - %I:%M %p', errors='coerce')
+        parsed_dates = pd.to_datetime(df[col_fecha].map(parse_rappi_datetime), errors="coerce")
         df["order_create_time_local"] = parsed_dates.dt.strftime("%Y-%m-%d %H:%M")
         iso = parsed_dates.dt.isocalendar()
         valid = parsed_dates.notna()
@@ -638,25 +845,38 @@ def process_rappi(df: pd.DataFrame) -> pd.DataFrame:
     return df_filtrado
 
 
+def prepare_frame(df: pd.DataFrame, platform: str, filename: str) -> pd.DataFrame:
+    df = clean_text_columns(df)
+    # Algunos CSV de Rappi traen vacío el encabezado de la primera columna (la tienda).
+    if platform == "rappi" and "Tienda" not in df.columns and len(df.columns):
+        first = str(df.columns[0])
+        if not first.strip() or first.startswith("Unnamed"):
+            df = df.rename(columns={df.columns[0]: "Tienda"})
+    # Se guarda el nombre del archivo: de ahí sale el año de las fechas de DiDi.
+    df["__archivo"] = filename or ""
+    return df
+
+
 @app.post("/api/index")
 async def process_file(files: List[UploadFile] = File(...), platform: str = Form(...)):
     df_list = []
     total_original_rows = 0
+    platform = platform.lower()
 
     for file in files:
         contents = await file.read()
-        if file.filename.endswith('.csv'):
+        if file.filename.lower().endswith('.csv'):
             try:
                 df = pd.read_csv(io.BytesIO(contents), sep=';', encoding='utf-8')
             except Exception:
                 df = pd.read_csv(io.BytesIO(contents), sep=';', encoding='latin1')
-            df_list.append(df)
+            df_list.append(prepare_frame(df, platform, file.filename))
             total_original_rows += len(df)
         else:
             excel_dfs = pd.read_excel(io.BytesIO(contents), sheet_name=None)
             for sheet_name, sheet_df in excel_dfs.items():
                 if not sheet_df.empty:
-                    df_list.append(sheet_df)
+                    df_list.append(prepare_frame(sheet_df, platform, file.filename))
                     total_original_rows += len(sheet_df)
         
     if not df_list:
@@ -664,7 +884,7 @@ async def process_file(files: List[UploadFile] = File(...), platform: str = Form
         
     combined_df = pd.concat(df_list, ignore_index=True)
 
-    if platform.lower() == 'didi':
+    if platform == 'didi':
         processed_df = process_didi(combined_df)
     else:
         processed_df = process_rappi(combined_df)
@@ -700,7 +920,6 @@ async def process_file(files: List[UploadFile] = File(...), platform: str = Form
     preview_df = processed_df.head(30).fillna("")
     preview_data = preview_df.to_dict('records')
 
-    import datetime
     fecha_actual = datetime.datetime.now().strftime("%d-%m-%Y")
     nombre_plataforma = platform.capitalize()
     nombre_archivo = f"{nombre_plataforma} Comentarios ({fecha_actual}).xlsx"
